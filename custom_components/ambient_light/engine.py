@@ -176,6 +176,9 @@ class Slot:
     down_since: float | None = None  # clock time the light dropped out (hard or soft); None while it is there
     release_rule: str | None = None  # why a follower was released
     released_at: float = 0.0
+    gate_on_until: float = 0.0
+    gate_off_until: float = 0.0
+    gate_stop_requested: bool = False
     takeback_ok: bool = False  # the release had no origin context: eligible for the automatic take-back
 
     @property
@@ -203,6 +206,7 @@ class Engine:
         hass: HomeAssistant,
         options: dict[str, Any],
         *,
+        follower_gates: dict[str, dict[str, str]] | None = None,
         clock: Callable[[], float] | None = None,
         rng: random.Random | None = None,
         run_senders: bool = True,
@@ -243,6 +247,11 @@ class Engine:
             )
         self.follower_ids = [e for e in self.slots if e != self.primary_id]
 
+        self.follower_gates = {
+            eid: requirements for eid, requirements in (follower_gates or {}).items()
+            if eid in self.follower_ids
+        }
+        self._gated_owned: set[str] = set()
         self.on = False
         self.paused = False
         self.mode = self.default_mode
@@ -254,6 +263,7 @@ class Engine:
         self._ctx_ids: deque[str] = deque(maxlen=CONTEXT_MEMORY)
         self._ctx_set: set[str] = set()
         self._unsub: Callable[[], None] | None = None
+        self._unsub_gates: Callable[[], None] | None = None
         self._unsub_calls: Callable[[], None] | None = None
         self._last_warn = -WARN_INTERVAL
         self._info_last: dict[tuple[str, str], float] = {}
@@ -373,13 +383,13 @@ class Engine:
         """Move released followers back to adopted; returns those moved.
 
         With ``only_off`` only followers currently ``off`` qualify (unavailable, unknown and on ones are
-        left alone); otherwise every released follower does. Never turns the light on or resumes a pause:
-        if the cycle is running they are sent the current colour on the next tick, else they are simply
-        adopted for when it runs.
+        left alone); otherwise every released ungated follower qualifies. Gated followers
+        must be off to re-adopt, and the sender still checks the gate before sending.
+        This does not turn on the virtual light or resume a paused cycle.
         """
         moved = []
         for eid in sorted(self.released):
-            if only_off:
+            if only_off or eid in self.follower_gates:
                 state = self.hass.states.get(eid)
                 if state is None or state.state != STATE_OFF:
                     continue
@@ -396,7 +406,27 @@ class Engine:
 
     @property
     def adopted(self) -> list[str]:
-        return [e for e in self.follower_ids if e not in self.released]
+        return [
+            eid for eid in self.follower_ids
+            if eid not in self.released and self._gate_open(eid) is True
+        ]
+
+    def _gate_open(self, eid: str) -> bool | None:
+        """Whether every required state matches, or None while an input is unknown."""
+        requirements = self.follower_gates.get(eid, {})
+        matches = True
+        for key, expected in requirements.items():
+            state = self.hass.states.get(key)
+            if _gone(state):
+                return None
+            matches &= state.state == expected
+        return matches
+
+    @callback
+    def _gate_changed(self, event: Event) -> None:
+        old, new = event.data.get("old_state"), event.data.get("new_state")
+        if old is None or new is None or old.state != new.state:
+            self.on_change()
 
     @property
     def brightness_target_pct(self) -> float:
@@ -423,6 +453,9 @@ class Engine:
             self.hass, list(self.slots), self._handle_state_event
         )
         self._unsub_calls = self.hass.bus.async_listen(EVENT_CALL_SERVICE, self._handle_service_call)
+        if self.follower_gates:
+            watched = {key for requirements in self.follower_gates.values() for key in requirements}
+            self._unsub_gates = async_track_state_change_event(self.hass, watched, self._gate_changed)
         pstate = self.hass.states.get(self.primary_id)
         if _gone(pstate):
             self._set_down(self.slots[self.primary_id])
@@ -438,28 +471,34 @@ class Engine:
         if self._unsub_calls:
             self._unsub_calls()
             self._unsub_calls = None
+        if self._unsub_gates:
+            self._unsub_gates()
+            self._unsub_gates = None
         await self._cancel_tasks()
 
     def _sync_tasks(self) -> None:
         """Spawn or cancel the sender tasks to match the active flag."""
         for slot in self.slots.values():
             running = slot.task is not None and not slot.task.done()
-            if self.active and self._run_senders and not running:
+            gated = slot.entity_id in self.follower_gates
+            needed = self.active or (self.started and gated)
+            if needed and self._run_senders and not running:
                 slot.task = self._create_task(
                     self._sender_loop(slot), f"ambient_light sender {slot.entity_id}"
                 )
-            elif not self.active and running:
+            elif not needed and running:
                 slot.task.cancel()
 
-    async def _cancel_tasks(self) -> None:
-        tasks = [s.task for s in self.slots.values() if s.task is not None]
-        for t in tasks:
-            t.cancel()
+    async def _cancel_tasks(self, keep_gated: bool = False) -> None:
+        slots = [s for s in self.slots.values() if not keep_gated or s.entity_id not in self.follower_gates]
+        tasks = [s.task for s in slots if s.task is not None]
+        for task in tasks:
+            task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        for s in self.slots.values():
-            s.task = None
-            s.in_flight = False
+        for slot in slots:
+            slot.task = None
+            slot.in_flight = False
 
     def _reset_sent(self) -> None:
         for s in self.slots.values():
@@ -485,7 +524,7 @@ class Engine:
         if mode is not None:
             self.default_mode = mode  # one source of truth: the effect chosen is the new default
         if not was_on:
-            self.released.clear()
+            self.released.intersection_update(self.follower_gates)
             self.mode = mode or self.default_mode
             self.colour.start(self.mode, now, hue=self._last_hue)
             if brightness_pct is not None:
@@ -512,11 +551,18 @@ class Engine:
         self.on = False
         self.paused = False
         self._last_hue = self.colour.hue_at(self._clock(), self.primary_rate)
-        await self._cancel_tasks()
+        # Gated senders finish an in-flight command before switching off, even if
+        # the cycle is restarted while the command is outstanding.
+        for eid in self._gated_owned:
+            self.slots[eid].gate_stop_requested = True
+        await self._cancel_tasks(keep_gated=True)
         self._reset_sent()
         if self.started:
-            targets = [self.primary_id, *self.adopted]
-            await asyncio.gather(*(self._send_off(e) for e in targets))
+            targets = [self.primary_id, *(eid for eid in self.adopted if eid not in self.follower_gates)]
+            await asyncio.gather(
+                *(self._send_off(eid) for eid in targets),
+                *(self.async_tick(self.slots[eid]) for eid in self._gated_owned),
+            )
         self.on_change()
 
     async def _send_off(self, entity_id: str) -> None:
@@ -565,6 +611,9 @@ class Engine:
         hue = self._last_hue
         if self.on:
             hue = self.colour.current(self._clock())
+        ungated_owned = {
+            eid for eid in self.follower_ids if eid not in self.follower_gates and eid not in self.released
+        } if self.on else set()
         return {
             "on": self.on,
             "paused": self.paused,
@@ -572,6 +621,7 @@ class Engine:
             "brightness_pct": self.bright.target,
             "hue": hue,
             "released": sorted(self.released),
+            "owned_followers": sorted(ungated_owned | self._gated_owned),
         }
 
     def apply_restored(self, data: dict[str, Any]) -> None:
@@ -589,6 +639,9 @@ class Engine:
         self.released = {e for e in data.get("released", []) if e in self.follower_ids}
         self.on = bool(data.get("on"))
         self.paused = bool(data.get("paused")) and self.on
+        # Older versions recorded adoption as a running cycle without a release.
+        previously_owned = data.get("owned_followers", self.follower_ids if self.on else [])
+        self._gated_owned = (set(previously_owned) & self.follower_gates.keys()) - self.released
         if self.on:
             # Colour starts afresh from the restored hue; no fade needed.
             self.colour.start(self.mode, now, hue=self._last_hue)
@@ -629,9 +682,12 @@ class Engine:
             self.paused = True
             self._sync_tasks()
             self.on_change()
-        if self.on and service in ("turn_on", "toggle"):
+        if service in ("turn_on", "toggle"):
             for eid in ids:
-                if eid in self.slots and eid != self.primary_id and eid not in self.released:
+                if (
+                    eid in self.slots and eid != self.primary_id and eid not in self.released
+                    and (self.on or eid in self.follower_gates)
+                ):
                     self._log_call("Releasing", eid, service, event.context, self.slots[eid])
                     self._mark_released(self.slots[eid], "service_call", False)
                     self.released.add(eid)
@@ -700,7 +756,19 @@ class Engine:
             self._resync(slot)
         elif slot.send_failed:
             self._failed_send_resync(slot)
-        if not self.on:
+        if new.state == STATE_ON:
+            slot.gate_on_until = 0.0
+        elif new.state == STATE_OFF and (self.is_ours(new.context) or not _has_origin(new.context)):
+            if slot.gate_off_until:
+                self._finish_gate_off(slot)
+                return
+            if slot.gate_on_until > self._clock() and old is not None and old.state == STATE_OFF:
+                return  # an attribute refresh is not an acknowledgement of a pending turn-on
+        if not self.on and eid not in self.follower_gates:
+            return
+        if eid in self.follower_gates and eid not in self._gated_owned and eid not in self.released:
+            if new.state == STATE_ON and not self.is_ours(new.context):
+                self._release(eid, "manual_on", new, old)
             return
         # The engine only ever sends hs/rgb: a follower that BECOMES colour-temp/white/brightness-only
         # was changed on the device, whatever the context says.
@@ -750,6 +818,8 @@ class Engine:
                 ((t + gap, *rest) for t, *rest in slot.history if slot.down_since - t <= ECHO_HISTORY),
                 maxlen=slot.history.maxlen,
             )
+            if slot.gate_on_until:
+                slot.gate_on_until += gap
             slot.down_since = None
         if self.on:
             _LOGGER.info(
@@ -882,7 +952,12 @@ class Engine:
             self.on_change()
 
     def _mark_released(self, slot: Slot, rule: str, takeback_ok: bool) -> None:
-        slot.release_rule, slot.released_at, slot.takeback_ok = rule, self._clock(), takeback_ok
+        self._gated_owned.discard(slot.entity_id)
+        slot.gate_on_until = slot.gate_off_until = 0.0
+        slot.gate_stop_requested = False
+        slot.release_rule, slot.released_at, slot.takeback_ok = (
+            rule, self._clock(), takeback_ok and slot.entity_id not in self.follower_gates
+        )
 
     def _maybe_take_back(self, slot: Slot, state) -> None:
         """Re-adopt a follower released for an unexplained change once the configured minutes have passed.
@@ -915,7 +990,12 @@ class Engine:
         due = self._clock()
         while True:
             await self.async_tick(slot)
-            due += 1.0 / slot.rate
+            rate = slot.rate
+            if slot.entity_id in self.follower_gates and (
+                not self.active or self._gate_open(slot.entity_id) is not True
+            ):
+                rate = min(rate, 1.0)
+            due += 1.0 / rate
             delay = due - self._clock()
             if delay < 0:
                 due = self._clock()
@@ -954,12 +1034,51 @@ class Engine:
         data.update(rgb_color=list(ints), brightness=b)
         return data, (ints, b)
 
+    def _finish_gate_off(self, slot: Slot) -> None:
+        self._gated_owned.discard(slot.entity_id)
+        slot.gate_on_until = slot.gate_off_until = 0.0
+        slot.gate_stop_requested = False
+        slot.last_sent = None
+        self.on_change()
+
+    async def _gated_tick_allowed(self, slot: Slot) -> bool:
+        eid = slot.entity_id
+        state = self.hass.states.get(eid)
+        if not self.started or _gone(state) or self._refresh_soft(slot):
+            return False
+        eligible = self._gate_open(eid) if self.on else False
+        if eligible is None:
+            return False
+        now = self._clock()
+        if eid in self._gated_owned and (not eligible or slot.gate_stop_requested or slot.gate_off_until):
+            if state.state == STATE_ON and now >= slot.gate_off_until:
+                slot.gate_on_until = 0.0
+                slot.gate_off_until = now + RECOVERY_GRACE
+                slot.in_flight = True
+                try:
+                    await self._send_off(eid)
+                finally:
+                    slot.in_flight = False
+                state = self.hass.states.get(eid)
+            # A late turn-on report must still be followed by a shutdown. Give the device
+            # the same acknowledgement window as the engine's colour echo history.
+            if (
+                state is not None and state.state == STATE_OFF
+                and eid in self._gated_owned and now >= slot.gate_on_until
+            ):
+                self._finish_gate_off(slot)
+            return False
+        return eligible and (eid in self._gated_owned or state.state == STATE_OFF)
+
     async def async_tick(self, slot: Slot) -> None:
         """Sample the shared clock and send ONE command, or skip. Never queues."""
-        if not self.active:
-            return
         if slot.in_flight:
             slot.skipped += 1
+            return
+        gated = slot.entity_id in self.follower_gates
+        if gated and not await self._gated_tick_allowed(slot):
+            return
+        if not self.active:
             return
         state = self.hass.states.get(slot.entity_id)
         if state is None or state.state == STATE_UNAVAILABLE:
@@ -980,6 +1099,10 @@ class Engine:
         while slot.history and self._clock() - slot.history[0][0] > ECHO_HISTORY:
             slot.history.popleft()
         slot.in_flight = True
+        if gated:
+            self._gated_owned.add(slot.entity_id)
+            if state.state == STATE_OFF:
+                slot.gate_on_until = float("inf")
         t0 = self._clock()
         try:
             await self.hass.services.async_call(
@@ -1000,6 +1123,9 @@ class Engine:
             rtt = max(0.0, self._clock() - t0)
             slot.ewma = rtt if slot.ewma is None else EWMA_ALPHA * rtt + (1 - EWMA_ALPHA) * slot.ewma
         finally:
+            if slot.gate_on_until == float("inf"):
+                # Even a service error can follow a dispatched device command.
+                slot.gate_on_until = self._clock() + ECHO_HISTORY
             slot.in_flight = False
 
     def _note_failure(self, entity_id: str, err: Exception) -> None:

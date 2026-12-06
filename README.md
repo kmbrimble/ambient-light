@@ -29,3 +29,17 @@ apply at once, with no reload: **Colour mode**, **Blend**, **Colour change speed
   - `ambient_light.readopt_followers` (`only_off`, default true) puts released followers back under the cycle's control,
     only those currently off by default. It never turns the light on or resumes a pause.
 
+
+To restrict a configured follower to particular Home Assistant states, add
+`ambient_light.follower_gates` in YAML and restart Home Assistant.
+
+```yaml
+ambient_light:
+  follower_gates:
+    light.example_follower:
+      sun.sun: below_horizon
+```
+
+Quote state strings such as "on" and "off". All requirements must match before the
+engine sends colour commands. When a known
+state closes the gate, the engine switches off only followers it still owns.

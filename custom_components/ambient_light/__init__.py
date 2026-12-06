@@ -24,7 +24,25 @@ from .const import (
 )
 from .engine import Engine
 
-CONFIG_SCHEMA = cv.empty_config_schema(DOMAIN)
+FOLLOWER_GATES = "follower_gates"
+CONFIG_SCHEMA = vol.Schema(
+    {
+        vol.Optional(DOMAIN, default=dict): vol.Any(
+            None,
+            vol.Schema(
+                {
+                    vol.Optional(FOLLOWER_GATES): vol.Schema({
+                        cv.entity_id: vol.All(
+                            vol.Schema({cv.entity_id: str}),
+                            vol.Length(min=1),
+                        ),
+                    }),
+                },
+            ),
+        ),
+    },
+    extra=vol.ALLOW_EXTRA,
+)
 
 SET_BRIGHTNESS_SCHEMA = cv.make_entity_service_schema(
     {
@@ -83,6 +101,9 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     hass.services.async_register(
         DOMAIN, SERVICE_READOPT_FOLLOWERS, _readopt_followers, schema=READOPT_SCHEMA
     )
+    hass.data.setdefault(DOMAIN, {})[FOLLOWER_GATES] = (config.get(DOMAIN) or {}).get(
+        FOLLOWER_GATES, {}
+    )
     return True
 
 
@@ -92,6 +113,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: AmbientConfigEntry) -> b
     entry.runtime_data = Engine(
         hass,
         dict(entry.options),
+        follower_gates=hass.data[DOMAIN][FOLLOWER_GATES],
         clock=hooks.get("clock"),
         rng=hooks.get("rng"),
         run_senders=hooks.get("run_senders", True),
